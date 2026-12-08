@@ -30,7 +30,7 @@
     "check": "npm run typecheck && npm test && npm run build && git diff --exit-code -- dist"
   },
   "devDependencies": {
-    "@types/node": "24.19.2",
+    "@types/node": "24.19.4",
     "@vercel/ncc": "0.45.0",
     "typescript": "6.0.3"
   }
