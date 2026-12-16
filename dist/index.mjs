@@ -146,6 +146,14 @@ function maskSecret(value) {
     if (value)
         process.stdout.write(`::add-mask::${escapeData(value)}\n`);
 }
+/** A failure whose annotation names what failed, not only the action. */
+class ActionError extends Error {
+    title;
+    constructor(title, message, options) {
+        super(message, options);
+        this.title = title;
+    }
+}
 function annotate(level, title, message) {
     process.stdout.write(`::${level} title=${escapeProperty(title)}::${escapeData(message)}\n`);
 }
@@ -164,12 +172,22 @@ async function withoutWorkflowCommands(run) {
         await flushedWrite(`::${resume}::\n`);
     }
 }
+/** Folds what `run` prints into one log group; the markers are flushed for the reason `withoutWorkflowCommands` gives. */
+async function group(title, run) {
+    await flushedWrite(`::group::${escapeData(title)}\n`);
+    try {
+        return await run();
+    }
+    finally {
+        await flushedWrite("::endgroup::\n");
+    }
+}
 function messageOf(error, fallback) {
     return error instanceof Error ? error.message : fallback;
 }
 function fail(error) {
     process.exitCode = 1;
-    annotate("error", ACTION_NAME, messageOf(error, `${ACTION_NAME} failed`));
+    annotate("error", error instanceof ActionError ? error.title : ACTION_NAME, messageOf(error, `${ACTION_NAME} failed`));
 }
 function readEventPayload(environment) {
     const eventPath = environment.GITHUB_EVENT_PATH;
@@ -340,9 +358,9 @@ class AiregOutputTooLarge extends Error {
         this.name = "AiregOutputTooLarge";
     }
 }
-/** Runs without a shell and with workflow commands suspended, because aireg echoes pull-request-controlled names.
- *  Oversized output is drained rather than stopped, so a publish never halts halfway. */
-const runAireg = ({ binary, args, cwd, env }) => withoutWorkflowCommands(() => new Promise((resolve, reject) => {
+/** Runs without a shell, in a log group, with workflow commands suspended because aireg echoes pull-request-controlled
+ *  names. Oversized output is drained rather than stopped, so a publish never halts halfway. */
+const runAireg = ({ binary, args, cwd, env }) => group(`aireg ${args.filter(arg => !arg.startsWith("-")).join(" ")}`, () => withoutWorkflowCommands(() => new Promise((resolve, reject) => {
     const child = (0,external_node_child_process_namespaceObject.spawn)(binary, [...args], { cwd, env, shell: false, stdio: ["ignore", "pipe", "pipe"] });
     child.stderr.on("data", (chunk) => process.stdout.write(chunk));
     const chunks = [];
@@ -372,7 +390,7 @@ const runAireg = ({ binary, args, cwd, env }) => withoutWorkflowCommands(() => n
         }
         reject(new AiregRefusal(`aireg ${args[0]} ${ended}: ${reason.message}${reason.hint ? ` Hint: ${reason.hint}` : ""}`, reason));
     });
-}));
+})));
 function runAiregPublish({ binary, runtimeDirectory, cwd, environment, tokens, dryRun, execute }) {
     return execute({
         binary,
@@ -1237,14 +1255,43 @@ function formatPreviewComment(preview, environment) {
     }
     return render("none");
 }
-function formatPublishFailureComment(environment, sha, error) {
-    const out = format(environment, MAX_LISTED_CHANGES);
+// aireg's codes for a registry that is busy or down; any other refusal fails the same way when rerun.
+const TRANSIENT = new Set(["busy", "unavailable"]);
+const AUTH = new Set(["unauthorized", "forbidden"]);
+/** What to do about a failed publish, from aireg's code: rerunning only helps when the failure was temporary. */
+function failureFix(error) {
+    const code = error instanceof AiregRefusal ? error.reason.code : undefined;
+    if (code !== undefined && TRANSIENT.has(code))
+        return "<b>To fix:</b> this looks temporary, so rerun this run.";
+    if (code !== undefined && AUTH.has(code))
+        return "<b>To fix:</b> update the registry token this step is given, then rerun this run.";
+    if (error instanceof AiregRefusal) {
+        return "<b>To fix:</b> rerunning fails the same way. Fix the cause in a pull request and merge it, or in the registry, then publish again.";
+    }
+    return "<b>To fix:</b> fix the cause in a pull request and merge it to publish. If the failure was temporary, rerun this run.";
+}
+function report_failureReason(error, environment) {
     const cap = (text) => redact(text, environment).slice(0, MAX_FAILURE_MESSAGE_CHARS);
     const { message, hint } = error instanceof AiregRefusal ? error.reason : { message: messageOf(error, "publishing failed"), hint: undefined };
+    return { message: cap(message), ...(hint === undefined ? {} : { hint: cap(hint) }) };
+}
+const commitLabel = (sha) => sha !== undefined && COMMIT_SHA.test(sha) ? ` <code>${escapeHtml(sha.slice(0, 7))}</code>` : "";
+/** The job summary of a failed run, which on a dispatch or schedule is its only report. */
+function formatPublishFailureSummary({ error, dryRun, version }, environment) {
+    const out = format(environment, MAX_LISTED_CHANGES);
+    const reason = report_failureReason(error, environment);
+    // A guard that stopped the run before it started already says what to do instead.
+    if (error instanceof ActionError)
+        return [...card({ title: "⏭️ Nothing was published", summary: out.cellProse(reason.message) }), ...footer(version, out)].join("\n").replace(/^\n/, "");
+    const title = dryRun ? "❌ Dry run failed" : `❌ Publishing${commitLabel(environment.GITHUB_SHA)} failed`;
+    return [...failureCard(title, reason, failureFix(error), out), ...footer(version, out)].join("\n").replace(/^\n/, "");
+}
+function formatPublishFailureComment(environment, sha, error) {
+    const out = format(environment, MAX_LISTED_CHANGES);
     const log = out.run ? `<a href="${escapeAttribute(out.run)}">run log</a>` : "run log";
     return [
         PUBLISH_FAILURE_MARKER,
-        ...failureCard(`❌ Publishing <code>${escapeHtml(sha.slice(0, 7))}</code> failed`, { message: cap(message), ...(hint === undefined ? {} : { hint: cap(hint) }) }, `<b>To fix:</b> open a pull request with the fix; merging it publishes. If the failure was temporary, rerun this run. The ${log} has the details.`, out).slice(1)
+        ...failureCard(`❌ Publishing${commitLabel(sha)} failed`, report_failureReason(error, environment), `${failureFix(error)} The ${log} has the details.`, out).slice(1)
     ].join("\n");
 }
 // Break GitHub autolinks with a word joiner; put it before // because URL parsers strip it from hostnames.
@@ -1543,6 +1590,9 @@ const checkoutBase = async ({ cwd, sha, repository, environment, token, git = ru
 
 
 const STALE_RERUN_ADVICE = `run ${ACTION_NAME} manually from the default branch instead`;
+const NOT_STARTED = "Publish not started";
+// aireg's own hint for these is how to sign in on a workstation, which does not apply on a runner.
+const TOKEN_HINT = "pass the registry's token to this step as `AIREG_TOKEN_<ALIAS>`, and check that it has not expired and may publish to this namespace.";
 /** GitHub runs schedules only from the default branch. */
 function onDefaultBranch(environment, payload) {
     if (environment.GITHUB_EVENT_NAME === "schedule")
@@ -1553,7 +1603,7 @@ function onDefaultBranch(environment, payload) {
 /** Publishing follows only the default branch's reviewed manifest, whatever the workflow's triggers allow. */
 function assertDefaultBranch(environment, payload) {
     if (!onDefaultBranch(environment, payload))
-        throw new Error(`${ACTION_NAME} publishes only from the repository's default branch`);
+        throw new ActionError(NOT_STARTED, `${ACTION_NAME} publishes only from the repository's default branch`);
 }
 /** Refuses a rerun whose commit is not the default branch's tip, so older artifacts cannot overwrite newer ones. */
 async function assertCurrentRerun(environment, payload, request) {
@@ -1569,11 +1619,11 @@ async function assertCurrentRerun(environment, payload, request) {
             .then(found => found?.object?.sha, () => undefined);
     }
     if (typeof tip !== "string" || !COMMIT_SHA.test(tip)) {
-        throw new Error(`this rerun could not confirm the default branch's latest commit, so it did not publish; ${STALE_RERUN_ADVICE}`);
+        throw new ActionError(NOT_STARTED, `this rerun could not confirm the default branch's latest commit, so it did not publish; ${STALE_RERUN_ADVICE}`);
     }
     const sha = environment.GITHUB_SHA ?? "";
     if (tip.toLowerCase() !== sha.toLowerCase()) {
-        throw new Error(`this rerun is for ${sha.slice(0, 7)}, but ${branch} has moved on to ${tip.slice(0, 7)}, so publishing it would put older artifacts over newer ones; ${STALE_RERUN_ADVICE}`);
+        throw new ActionError(NOT_STARTED, `this rerun is for ${sha.slice(0, 7)}, but ${branch} has moved on to ${tip.slice(0, 7)}, so publishing it would put older artifacts over newer ones; ${STALE_RERUN_ADVICE}`);
     }
 }
 /** A failed publish is otherwise only a failed run, so the merged pull request it came from is told. */
@@ -1604,7 +1654,7 @@ async function reportPublishFailure(environment, payload, error, request) {
         annotate("warning", ACTION_NAME, "the failed publish could not be reported on its pull request");
     }
 }
-async function publishOnce({ environment, dryRun, install, execute, trusted }) {
+async function publishOnce({ environment, dryRun, install, execute, trusted, ran }) {
     const supplied = suppliedTokens(environment);
     // Another branch's manifest is unreviewed, so it could point a registry's name, and its token, anywhere.
     const tokens = trusted ? supplied : {};
@@ -1614,6 +1664,7 @@ async function publishOnce({ environment, dryRun, install, execute, trusted }) {
     const cwd = resolveWorkingDirectory(environment);
     assertManifest(cwd);
     const { binary, directory, version } = await install({ environment, cwd });
+    ran.version = version;
     try {
         const raw = await runAiregPublish({ binary, runtimeDirectory: directory, cwd, environment, tokens, dryRun, execute });
         return { version, result: dryRun ? dryRunResult(raw) : publishedResult(raw) };
@@ -1645,10 +1696,12 @@ async function publishWithOutputs(options) {
     setOutput(environment, "status", "failure" in run ? "failed" : "success");
     setOutput(environment, "aireg-version", run.version);
     if ("failure" in run) {
-        // aireg's own answer here is how to sign in on a workstation, which would mislead on a runner.
-        if (!options.trusted && run.failure.reason.code === "unauthorized") {
+        const { reason } = run.failure;
+        if (!options.trusted && reason.code === "unauthorized") {
             throw new Error("this dry run is not on the default branch, so it ran without registry tokens, and the registry needs one; preview the branch in a pull request, or dry-run the default branch");
         }
+        if (reason.code === "unauthorized" || reason.code === "forbidden")
+            throw new AiregRefusal(run.failure.message, { ...reason, hint: TOKEN_HINT });
         throw run.failure;
     }
     writeStepSummary(environment, formatPublishSummary(run, environment));
@@ -1656,18 +1709,36 @@ async function publishWithOutputs(options) {
     const counts = `${published.length}, unchanged ${unchanged.length}, skipped ${run.result.skipped.length}`;
     annotate("notice", ACTION_NAME, dryRun ? `would publish ${counts} (dry run)` : `published ${counts}`);
 }
+/** The annotation: what failed as its title, and aireg's own words without the exit status. */
+function annotated(error, dryRun) {
+    if (error instanceof ActionError)
+        return error;
+    if (!(error instanceof AiregRefusal))
+        return new ActionError(dryRun ? "Dry run failed" : "Publish failed", messageOf(error, "publishing failed"), { cause: error });
+    const { code, message, hint } = error.reason;
+    const title = code === "unauthorized" || code === "forbidden" ? "Registry token not accepted" : dryRun ? "Dry run refused" : "Publish refused";
+    return new ActionError(title, `${message}${hint ? ` Hint: ${hint}` : ""}`, { cause: error });
+}
 async function runPublish({ environment, payload, dryRun, request = githubRequest, install = installCli, execute = runAireg }) {
-    if (!dryRun) {
-        assertDefaultBranch(environment, payload);
-        await assertCurrentRerun(environment, payload, request);
-    }
+    const ran = {};
     try {
-        await publishWithOutputs({ environment, dryRun, install, execute, trusted: onDefaultBranch(environment, payload) });
+        if (!dryRun) {
+            assertDefaultBranch(environment, payload);
+            await assertCurrentRerun(environment, payload, request);
+        }
+        try {
+            await publishWithOutputs({ environment, dryRun, install, execute, trusted: onDefaultBranch(environment, payload), ran });
+        }
+        catch (error) {
+            if (!dryRun && environment.GITHUB_EVENT_NAME === "push")
+                await reportPublishFailure(environment, payload, error, request);
+            throw error;
+        }
     }
     catch (error) {
-        if (!dryRun && environment.GITHUB_EVENT_NAME === "push")
-            await reportPublishFailure(environment, payload, error, request);
-        throw error;
+        // Without a pull request to comment on, the summary is a dispatch or schedule run's only report.
+        writeStepSummary(environment, formatPublishFailureSummary({ error, dryRun, ...(ran.version ? { version: ran.version } : {}) }, environment));
+        throw annotated(error, dryRun);
     }
 }
 

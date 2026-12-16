@@ -24,13 +24,20 @@ async function fakeAireg(t: TestContext, script: (directory: string) => string):
 const run = (binary: string, cwd: string, args: string[] = ["publish", "--json"]) => runAireg({ binary, args, cwd, env: ENV });
 
 describe("runAireg", () => {
-  it("returns captured stdout with workflow commands suspended around the run", async t => {
+  it("returns captured stdout with workflow commands suspended around the run, inside a log group", async t => {
     const written = captureStdout(t);
     const { directory, binary } = await fakeAireg(t, () => "#!/bin/sh\necho '::warning::from a pull request'\n");
     assert.equal(await run(binary, directory), "::warning::from a pull request\n");
-    const resume = /^::stop-commands::([0-9a-f-]{36})\n$/.exec(written[0] ?? "")?.[1];
-    assert.ok(resume, "the first write suspends workflow commands");
-    assert.deepEqual(written, [`::stop-commands::${resume}\n`, `::${resume}::\n`]);
+    const resume = /^::stop-commands::([0-9a-f-]{36})\n$/.exec(written[1] ?? "")?.[1];
+    assert.ok(resume, "the write after the group opens suspends workflow commands");
+    assert.deepEqual(written, ["::group::aireg publish\n", `::stop-commands::${resume}\n`, `::${resume}::\n`, "::endgroup::\n"]);
+  });
+
+  it("names a group by the command alone, without its flags", async t => {
+    const written = captureStdout(t);
+    const { directory, binary } = await fakeAireg(t, () => "#!/bin/sh\n");
+    await run(binary, directory, ["adapter", "install", "acme", "--yes", "--json"]);
+    assert.equal(written[0], "::group::aireg adapter install acme\n");
   });
 
   it("resumes workflow commands after a failed run", async t => {
@@ -38,8 +45,8 @@ describe("runAireg", () => {
     silenceStderr(t);
     const { directory, binary } = await fakeAireg(t, () => "#!/bin/sh\nexit 5\n");
     await assert.rejects(run(binary, directory), { message: "aireg publish exited with status 5" });
-    const resume = /^::stop-commands::(.+)\n$/.exec(written[0] ?? "")?.[1];
-    assert.equal(written.at(-1), `::${resume}::\n`);
+    const resume = /^::stop-commands::(.+)\n$/.exec(written[1] ?? "")?.[1];
+    assert.deepEqual(written.slice(-2), [`::${resume}::\n`, "::endgroup::\n"]);
   });
 
   it("redacts a token before shortening the reason, so a cut cannot leave part of it", async t => {
@@ -86,9 +93,9 @@ describe("runAireg", () => {
       return true;
     });
     const printed = log.join("");
-    const resume = /^::stop-commands::([0-9a-f-]{36})\n/.exec(printed)?.[1];
-    assert.ok(resume, "the first line suspends workflow commands");
-    assert.ok(printed.endsWith(`::${resume}::\n`), "commands resume only after everything aireg printed");
+    const resume = /^::group::aireg publish\n::stop-commands::([0-9a-f-]{36})\n/.exec(printed)?.[1];
+    assert.ok(resume, "the group opens, then workflow commands are suspended");
+    assert.ok(printed.endsWith(`::${resume}::\n::endgroup::\n`), "commands resume only after everything aireg printed");
     assert.match(printed, /not an artifact/);
   });
 

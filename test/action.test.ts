@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
-  annotate, fail, getBooleanInput, getInput, maskSecret, readEventPayload, repositoryOf, runUrl, setOutput,
+  ActionError, annotate, fail, getBooleanInput, group, getInput, maskSecret, readEventPayload, repositoryOf, runUrl, setOutput,
   withoutWorkflowCommands, writeStepSummary
 } from "../src/action.ts";
 import { captureStdout, temporaryDirectory } from "./helpers/action.ts";
@@ -96,6 +96,22 @@ describe("fail", () => {
       "::error title=ai-registry Action::could not publish%0Asecond line\n",
       "::error title=ai-registry Action::ai-registry Action failed\n"
     ]);
+  });
+
+  it("titles the annotation with what failed when the error names it", t => {
+    const written = captureStdout(t);
+    const previous = process.exitCode;
+    t.after(() => { process.exitCode = previous; });
+    fail(new ActionError("Publish refused: a, b", "the registry refused my-skill"));
+    assert.deepEqual(written, ["::error title=Publish refused%3A a%2C b::the registry refused my-skill\n"]);
+  });
+});
+
+describe("group", () => {
+  it("folds the run into one log group and closes it when the run fails", async t => {
+    const written = captureStdout(t);
+    await assert.rejects(group("aireg publish\n::warning::x", async () => { throw new Error("failed"); }), /failed/);
+    assert.deepEqual(written, ["::group::aireg publish%0A::warning::x\n", "::endgroup::\n"]);
   });
 });
 

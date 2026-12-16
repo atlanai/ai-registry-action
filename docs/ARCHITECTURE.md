@@ -28,7 +28,7 @@ ai-registry Action is a JavaScript action on the `node24` runtime (`action.yml`,
 3. Fetch aireg's stable release manifest, verify its Ed25519 signature against the pinned release key, and download this runner's binary at the exact size and SHA-256 the manifest states.
 4. With no credentials, list the manifest's registries and install their signed adapters.
 5. Run `aireg publish --yes --json`, plus `--dry-run` when requested, with an allowlisted environment and the named tokens, and with workflow commands suspended so aireg's output cannot issue them.
-6. Validate the answer, then redact and escape it for outputs, the step summary and, when a publish fails, a comment on the merged pull request.
+6. Validate the answer, then redact and escape it for outputs, the step summary and, when a publish fails, a comment on the merged pull request. A failed run still writes its step summary and titles its error annotation with what failed; aireg's output sits in one log group per command.
 7. Remove the runtime directory on every exit.
 
 ## Pull-request preview

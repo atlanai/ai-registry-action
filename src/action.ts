@@ -50,6 +50,16 @@ export function maskSecret(value: string): void {
   if (value) process.stdout.write(`::add-mask::${escapeData(value)}\n`);
 }
 
+/** A failure whose annotation names what failed, not only the action. */
+export class ActionError extends Error {
+  readonly title: string;
+
+  constructor(title: string, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.title = title;
+  }
+}
+
 export function annotate(level: "notice" | "warning" | "error", title: string, message: string): void {
   process.stdout.write(`::${level} title=${escapeProperty(title)}::${escapeData(message)}\n`);
 }
@@ -70,13 +80,23 @@ export async function withoutWorkflowCommands<T>(run: () => Promise<T>): Promise
   }
 }
 
+/** Folds what `run` prints into one log group; the markers are flushed for the reason `withoutWorkflowCommands` gives. */
+export async function group<T>(title: string, run: () => Promise<T>): Promise<T> {
+  await flushedWrite(`::group::${escapeData(title)}\n`);
+  try {
+    return await run();
+  } finally {
+    await flushedWrite("::endgroup::\n");
+  }
+}
+
 export function messageOf(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
 }
 
 export function fail(error: unknown): void {
   process.exitCode = 1;
-  annotate("error", ACTION_NAME, messageOf(error, `${ACTION_NAME} failed`));
+  annotate("error", error instanceof ActionError ? error.title : ACTION_NAME, messageOf(error, `${ACTION_NAME} failed`));
 }
 
 export function readEventPayload(environment: Environment): unknown {

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { ActionError } from "../src/action.ts";
 import { AiregRefusal, type Artifact, type PublishResult } from "../src/aireg.ts";
 import { ASSETS_URL, CLAUDE_CODE_URL, CODEX_URL, MAX_FIX_PROMPT_CHARS, MAX_GITHUB_COMMENT_BYTES } from "../src/constants.ts";
 import {
   codeSpan, conflictsOf, escapeText, exportChanges, formatPreviewComment, formatPreviewSummary,
-  formatPublishFailureComment, formatPublishSummary, overwritesOf, type Preview
+  formatPublishFailureComment, formatPublishFailureSummary, formatPublishSummary, overwritesOf, type Preview
 } from "../src/report.ts";
 import { assertMarkdownSnapshot } from "./helpers/action.ts";
 import {
@@ -428,6 +429,51 @@ describe("coding-agent handoff", () => {
     assert.match(anchors[0] ?? "", /&amp;repo=acme%2Fskills&amp;branch=feature%2Freview">$/);
     for (const { url } of buttons(comment)) assert.match(promptOf(url), /say "hi" & <b onclick="x">bye<\/b>/);
     assert.match(comment, /^<h3>❌ aireg can't publish this<\/h3>\n<p>skill review: say &quot;hi&quot; &amp; &lt;b onclick=&quot;x&quot;&gt;bye&lt;\/b&gt;<\/p>$/m);
+  });
+});
+
+describe("formatPublishFailureSummary", () => {
+  const environment = { GITHUB_REPOSITORY: "acme/skills", GITHUB_RUN_ID: "42", GITHUB_SHA: SHA };
+  const refused = (code: string) => new AiregRefusal(`aireg publish exited with status 1: The registry refused \`my-skill\`. Hint: Try again.`,
+    { code, message: "The registry refused `my-skill`.", hint: "Try again." });
+
+  it("reports a refusal with aireg's words, its suggestion, the version and the run log", t => {
+    assertMarkdownSnapshot(t, formatPublishFailureSummary({ error: refused("conflict"), dryRun: false, version: "0.2.0" }, environment));
+  });
+
+  for (const [name, error, advice] of [
+    ["a temporary refusal", refused("unavailable"), /this looks temporary, so rerun this run\./],
+    ["a busy registry", refused("busy"), /this looks temporary, so rerun this run\./],
+    ["a rejected token", refused("forbidden"), /update the registry token this step is given, then rerun this run\./],
+    ["a refusal that fails the same way again", refused("conflict"), /rerunning fails the same way\./],
+    ["a refusal without a code", new AiregRefusal("no", { message: "no" }), /rerunning fails the same way\./],
+    ["a failure before aireg answered", new Error("aireg download timed out"), /If the failure was temporary, rerun this run\./]
+  ] as const) {
+    it(`advises on ${name}`, () => {
+      const summary = formatPublishFailureSummary({ error, dryRun: false }, environment);
+      assert.match(summary, advice);
+      assertSafeCard(summary);
+    });
+  }
+
+  it("titles a failed dry run as one", () => {
+    assert.match(formatPublishFailureSummary({ error: refused("invalid"), dryRun: true }, environment), /^<h3>❌ Dry run failed<\/h3>\n/);
+  });
+
+  it("leaves the commit out of the title when the run names none", () => {
+    assert.match(formatPublishFailureSummary({ error: new Error("no"), dryRun: false }, { GITHUB_SHA: "main" }), /^<h3>❌ Publishing failed<\/h3>\n/);
+  });
+
+  it("says nothing was published, without advice, when a guard stopped the run", () => {
+    const summary = formatPublishFailureSummary({ error: new ActionError("Publish not started", "this rerun is for ddddddd, but main has moved on"), dryRun: false }, environment);
+    assert.match(summary, /^<h3>⏭️ Nothing was published<\/h3>\n<p>this rerun is for ddddddd, but main has moved on<\/p>\n/);
+    assert.doesNotMatch(summary, /To fix/);
+  });
+
+  it("redacts a token in the message and the suggestion", () => {
+    const summary = formatPublishFailureSummary({ error: new AiregRefusal("x", { code: "conflict", message: "refused secret-token-123", hint: "secret-token-123" }), dryRun: false },
+      { ...environment, AIREG_TOKEN_TEAM: "secret-token-123" });
+    assert.doesNotMatch(summary, /secret-token/);
   });
 });
 
