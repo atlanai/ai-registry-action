@@ -1,7 +1,7 @@
-import { type Environment, messageOf, runUrl, setOutput } from "./action.ts";
+import { ActionError, type Environment, messageOf, runUrl, setOutput } from "./action.ts";
 import { type AiregReason, AiregRefusal, type Artifact, type Changes, type PublishResult, type Skip } from "./aireg.ts";
 import {
-  AI_REGISTRY_URL, ASSETS_URL, CLAUDE_CODE_URL, CODEX_URL, GITHUB_SERVER, MANIFEST_FILE,
+  AI_REGISTRY_URL, ASSETS_URL, CLAUDE_CODE_URL, CODEX_URL, COMMIT_SHA, GITHUB_SERVER, MANIFEST_FILE,
   MAX_COMMENT_LISTED_CHANGES, MAX_FAILURE_MESSAGE_CHARS, MAX_FIX_PROMPT_CHARS, MAX_GITHUB_COMMENT_BYTES, MAX_LISTED_CHANGES,
   PREVIEW_MARKER, PUBLISH_FAILURE_MARKER
 } from "./constants.ts";
@@ -463,19 +463,45 @@ export function formatPreviewComment(preview: Preview, environment: Environment)
   return render("none");
 }
 
-export function formatPublishFailureComment(environment: Environment, sha: string, error: unknown): string {
-  const out = format(environment, MAX_LISTED_CHANGES);
+// aireg's codes for a registry that is busy or down; any other refusal fails the same way when rerun.
+const TRANSIENT = new Set(["busy", "unavailable"]);
+const AUTH = new Set(["unauthorized", "forbidden"]);
+
+/** What to do about a failed publish, from aireg's code: rerunning only helps when the failure was temporary. */
+function failureFix(error: unknown): string {
+  const code = error instanceof AiregRefusal ? error.reason.code : undefined;
+  if (code !== undefined && TRANSIENT.has(code)) return "<b>To fix:</b> this looks temporary, so rerun this run.";
+  if (code !== undefined && AUTH.has(code)) return "<b>To fix:</b> update the registry token this step is given, then rerun this run.";
+  if (error instanceof AiregRefusal) {
+    return "<b>To fix:</b> rerunning fails the same way. Fix the cause in a pull request and merge it, or in the registry, then publish again.";
+  }
+  return "<b>To fix:</b> fix the cause in a pull request and merge it to publish. If the failure was temporary, rerun this run.";
+}
+
+function failureReason(error: unknown, environment: Environment): AiregReason {
   const cap = (text: string) => redact(text, environment).slice(0, MAX_FAILURE_MESSAGE_CHARS);
   const { message, hint } = error instanceof AiregRefusal ? error.reason : { message: messageOf(error, "publishing failed"), hint: undefined };
+  return { message: cap(message), ...(hint === undefined ? {} : { hint: cap(hint) }) };
+}
+
+const commitLabel = (sha: string | undefined): string => sha !== undefined && COMMIT_SHA.test(sha) ? ` <code>${escapeHtml(sha.slice(0, 7))}</code>` : "";
+
+/** The job summary of a failed run, which on a dispatch or schedule is its only report. */
+export function formatPublishFailureSummary({ error, dryRun, version }: { error: unknown; dryRun: boolean; version?: string }, environment: Environment): string {
+  const out = format(environment, MAX_LISTED_CHANGES);
+  const reason = failureReason(error, environment);
+  // A guard that stopped the run before it started already says what to do instead.
+  if (error instanceof ActionError) return [...card({ title: "⏭️ Nothing was published", summary: out.cellProse(reason.message) }), ...footer(version, out)].join("\n").replace(/^\n/, "");
+  const title = dryRun ? "❌ Dry run failed" : `❌ Publishing${commitLabel(environment.GITHUB_SHA)} failed`;
+  return [...failureCard(title, reason, failureFix(error), out), ...footer(version, out)].join("\n").replace(/^\n/, "");
+}
+
+export function formatPublishFailureComment(environment: Environment, sha: string, error: unknown): string {
+  const out = format(environment, MAX_LISTED_CHANGES);
   const log = out.run ? `<a href="${escapeAttribute(out.run)}">run log</a>` : "run log";
   return [
     PUBLISH_FAILURE_MARKER,
-    ...failureCard(
-      `❌ Publishing <code>${escapeHtml(sha.slice(0, 7))}</code> failed`,
-      { message: cap(message), ...(hint === undefined ? {} : { hint: cap(hint) }) },
-      `<b>To fix:</b> open a pull request with the fix; merging it publishes. If the failure was temporary, rerun this run. The ${log} has the details.`,
-      out
-    ).slice(1)
+    ...failureCard(`❌ Publishing${commitLabel(sha)} failed`, failureReason(error, environment), `${failureFix(error)} The ${log} has the details.`, out).slice(1)
   ].join("\n");
 }
 

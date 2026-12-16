@@ -1,5 +1,7 @@
 import fsp from "node:fs/promises";
-import { annotate, type Environment, getInput, maskSecret, repositoryOf, setOutput, writeStepSummary } from "./action.ts";
+import {
+  ActionError, annotate, type Environment, getInput, maskSecret, messageOf, repositoryOf, setOutput, writeStepSummary
+} from "./action.ts";
 import {
   AiregOutputTooLarge, AiregRefusal, dryRunResult, type Execute, publishedResult, type PublishResult, runAireg,
   runAiregPublish
@@ -7,7 +9,9 @@ import {
 import { ACTION_NAME, COMMIT_SHA, PUBLISH_FAILURE_MARKER } from "./constants.ts";
 import { defaultBranchOf, githubRequest, type GitHubRequest, repositoryPath, upsertMarkerComment } from "./github.ts";
 import { type Install, installCli } from "./install.ts";
-import { exportChanges, formatPublishFailureComment, formatPublishSummary, setPublishOutputs } from "./report.ts";
+import {
+  exportChanges, formatPublishFailureComment, formatPublishFailureSummary, formatPublishSummary, setPublishOutputs
+} from "./report.ts";
 import { suppliedTokens } from "./tokens.ts";
 import { assertManifest, resolveWorkingDirectory } from "./workspace.ts";
 
@@ -20,9 +24,17 @@ export interface PublishOptions {
   execute?: Execute;
 }
 
-type PublishFlow = Required<Pick<PublishOptions, "environment" | "dryRun" | "install" | "execute">> & { trusted: boolean };
+/** What a run learned before it failed, for its report. */
+interface Ran {
+  version?: string;
+}
+
+type PublishFlow = Required<Pick<PublishOptions, "environment" | "dryRun" | "install" | "execute">> & { trusted: boolean; ran: Ran };
 
 const STALE_RERUN_ADVICE = `run ${ACTION_NAME} manually from the default branch instead`;
+const NOT_STARTED = "Publish not started";
+// aireg's own hint for these is how to sign in on a workstation, which does not apply on a runner.
+const TOKEN_HINT = "pass the registry's token to this step as `AIREG_TOKEN_<ALIAS>`, and check that it has not expired and may publish to this namespace.";
 
 /** GitHub runs schedules only from the default branch. */
 export function onDefaultBranch(environment: Environment, payload: unknown): boolean {
@@ -33,7 +45,7 @@ export function onDefaultBranch(environment: Environment, payload: unknown): boo
 
 /** Publishing follows only the default branch's reviewed manifest, whatever the workflow's triggers allow. */
 export function assertDefaultBranch(environment: Environment, payload: unknown): void {
-  if (!onDefaultBranch(environment, payload)) throw new Error(`${ACTION_NAME} publishes only from the repository's default branch`);
+  if (!onDefaultBranch(environment, payload)) throw new ActionError(NOT_STARTED, `${ACTION_NAME} publishes only from the repository's default branch`);
 }
 
 /** Refuses a rerun whose commit is not the default branch's tip, so older artifacts cannot overwrite newer ones. */
@@ -49,11 +61,11 @@ export async function assertCurrentRerun(environment: Environment, payload: unkn
       .then(found => (found as { object?: { sha?: unknown } } | undefined)?.object?.sha, () => undefined);
   }
   if (typeof tip !== "string" || !COMMIT_SHA.test(tip)) {
-    throw new Error(`this rerun could not confirm the default branch's latest commit, so it did not publish; ${STALE_RERUN_ADVICE}`);
+    throw new ActionError(NOT_STARTED, `this rerun could not confirm the default branch's latest commit, so it did not publish; ${STALE_RERUN_ADVICE}`);
   }
   const sha = environment.GITHUB_SHA ?? "";
   if (tip.toLowerCase() !== sha.toLowerCase()) {
-    throw new Error(`this rerun is for ${sha.slice(0, 7)}, but ${branch} has moved on to ${tip.slice(0, 7)}, so publishing it would put older artifacts over newer ones; ${STALE_RERUN_ADVICE}`);
+    throw new ActionError(NOT_STARTED, `this rerun is for ${sha.slice(0, 7)}, but ${branch} has moved on to ${tip.slice(0, 7)}, so publishing it would put older artifacts over newer ones; ${STALE_RERUN_ADVICE}`);
   }
 }
 
@@ -86,7 +98,7 @@ export async function reportPublishFailure(environment: Environment, payload: un
 
 type PublishRun = { version: string; result: PublishResult } | { version: string; failure: AiregRefusal };
 
-async function publishOnce({ environment, dryRun, install, execute, trusted }: PublishFlow): Promise<PublishRun> {
+async function publishOnce({ environment, dryRun, install, execute, trusted, ran }: PublishFlow): Promise<PublishRun> {
   const supplied = suppliedTokens(environment);
   // Another branch's manifest is unreviewed, so it could point a registry's name, and its token, anywhere.
   const tokens = trusted ? supplied : {};
@@ -96,6 +108,7 @@ async function publishOnce({ environment, dryRun, install, execute, trusted }: P
   const cwd = resolveWorkingDirectory(environment);
   assertManifest(cwd);
   const { binary, directory, version } = await install({ environment, cwd });
+  ran.version = version;
   try {
     const raw = await runAiregPublish({ binary, runtimeDirectory: directory, cwd, environment, tokens, dryRun, execute });
     return { version, result: dryRun ? dryRunResult(raw) : publishedResult(raw) };
@@ -123,10 +136,11 @@ async function publishWithOutputs(options: PublishFlow): Promise<void> {
   setOutput(environment, "status", "failure" in run ? "failed" : "success");
   setOutput(environment, "aireg-version", run.version);
   if ("failure" in run) {
-    // aireg's own answer here is how to sign in on a workstation, which would mislead on a runner.
-    if (!options.trusted && run.failure.reason.code === "unauthorized") {
+    const { reason } = run.failure;
+    if (!options.trusted && reason.code === "unauthorized") {
       throw new Error("this dry run is not on the default branch, so it ran without registry tokens, and the registry needs one; preview the branch in a pull request, or dry-run the default branch");
     }
+    if (reason.code === "unauthorized" || reason.code === "forbidden") throw new AiregRefusal(run.failure.message, { ...reason, hint: TOKEN_HINT });
     throw run.failure;
   }
   writeStepSummary(environment, formatPublishSummary(run, environment));
@@ -135,17 +149,33 @@ async function publishWithOutputs(options: PublishFlow): Promise<void> {
   annotate("notice", ACTION_NAME, dryRun ? `would publish ${counts} (dry run)` : `published ${counts}`);
 }
 
+/** The annotation: what failed as its title, and aireg's own words without the exit status. */
+function annotated(error: unknown, dryRun: boolean): ActionError {
+  if (error instanceof ActionError) return error;
+  if (!(error instanceof AiregRefusal)) return new ActionError(dryRun ? "Dry run failed" : "Publish failed", messageOf(error, "publishing failed"), { cause: error });
+  const { code, message, hint } = error.reason;
+  const title = code === "unauthorized" || code === "forbidden" ? "Registry token not accepted" : dryRun ? "Dry run refused" : "Publish refused";
+  return new ActionError(title, `${message}${hint ? ` Hint: ${hint}` : ""}`, { cause: error });
+}
+
 export async function runPublish({
   environment, payload, dryRun, request = githubRequest, install = installCli, execute = runAireg
 }: PublishOptions): Promise<void> {
-  if (!dryRun) {
-    assertDefaultBranch(environment, payload);
-    await assertCurrentRerun(environment, payload, request);
-  }
+  const ran: Ran = {};
   try {
-    await publishWithOutputs({ environment, dryRun, install, execute, trusted: onDefaultBranch(environment, payload) });
+    if (!dryRun) {
+      assertDefaultBranch(environment, payload);
+      await assertCurrentRerun(environment, payload, request);
+    }
+    try {
+      await publishWithOutputs({ environment, dryRun, install, execute, trusted: onDefaultBranch(environment, payload), ran });
+    } catch (error) {
+      if (!dryRun && environment.GITHUB_EVENT_NAME === "push") await reportPublishFailure(environment, payload, error, request);
+      throw error;
+    }
   } catch (error) {
-    if (!dryRun && environment.GITHUB_EVENT_NAME === "push") await reportPublishFailure(environment, payload, error, request);
-    throw error;
+    // Without a pull request to comment on, the summary is a dispatch or schedule run's only report.
+    writeStepSummary(environment, formatPublishFailureSummary({ error, dryRun, ...(ran.version ? { version: ran.version } : {}) }, environment));
+    throw annotated(error, dryRun);
   }
 }

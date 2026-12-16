@@ -361,7 +361,15 @@ exports[`formatPublishFailureComment > tells the merged pull request why publish
 <!-- aireg-publish-failure -->
 <h3>❌ Publishing <code>ccccccc</code> failed</h3>
 <p>The registry refused <code>review</code>.</p>
-<p><b>To fix:</b> open a pull request with the fix; merging it publishes. If the failure was temporary, rerun this run. The <a href="https://github.com/acme/skills/actions/runs/42">run log</a> has the details.<br><sub>aireg suggests: Add a description.</sub></p>
+<p><b>To fix:</b> rerunning fails the same way. Fix the cause in a pull request and merge it, or in the registry, then publish again. The <a href="https://github.com/acme/skills/actions/runs/42">run log</a> has the details.<br><sub>aireg suggests: Add a description.</sub></p>
+`;
+
+exports[`formatPublishFailureSummary > reports a refusal with aireg's words, its suggestion, the version and the run log 1`] = `
+<h3>❌ Publishing <code>ccccccc</code> failed</h3>
+<p>The registry refused <code>my-skill</code>.</p>
+<p><b>To fix:</b> rerunning fails the same way. Fix the cause in a pull request and merge it, or in the registry, then publish again.<br><sub>aireg suggests: Try again.</sub></p>
+
+<sub>aireg 0.2.0 · [Run log](https://github.com/acme/skills/actions/runs/42)</sub>
 `;
 
 exports[`formatPublishSummary > calls out removed files in each artifact's row, naming at most twenty per artifact 1`] = `

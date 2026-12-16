@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { type Environment, withoutWorkflowCommands } from "./action.ts";
+import { type Environment, group, withoutWorkflowCommands } from "./action.ts";
 import {
   MANIFEST_FILE, MAX_ARTIFACT_DEPENDENCIES, MAX_CHANGED_FILES, MAX_CHANGED_PATH_CHARS, MAX_CLI_OUTPUT_BYTES,
   MAX_FIELD_CHARS, MAX_PUBLISHED_ARTIFACTS, MAX_REASON_CHARS, MAX_REGISTRIES,
@@ -33,9 +33,9 @@ export class AiregOutputTooLarge extends Error {
   }
 }
 
-/** Runs without a shell and with workflow commands suspended, because aireg echoes pull-request-controlled names.
- *  Oversized output is drained rather than stopped, so a publish never halts halfway. */
-export const runAireg: Execute = ({ binary, args, cwd, env }) => withoutWorkflowCommands(() => new Promise<string>((resolve, reject) => {
+/** Runs without a shell, in a log group, with workflow commands suspended because aireg echoes pull-request-controlled
+ *  names. Oversized output is drained rather than stopped, so a publish never halts halfway. */
+export const runAireg: Execute = ({ binary, args, cwd, env }) => group(`aireg ${args.filter(arg => !arg.startsWith("-")).join(" ")}`, () => withoutWorkflowCommands(() => new Promise<string>((resolve, reject) => {
   const child = spawn(binary, [...args], { cwd, env, shell: false, stdio: ["ignore", "pipe", "pipe"] });
   child.stderr.on("data", (chunk: Buffer) => process.stdout.write(chunk));
   const chunks: Buffer[] = [];
@@ -62,7 +62,7 @@ export const runAireg: Execute = ({ binary, args, cwd, env }) => withoutWorkflow
     }
     reject(new AiregRefusal(`aireg ${args[0]} ${ended}: ${reason.message}${reason.hint ? ` Hint: ${reason.hint}` : ""}`, reason));
   });
-}));
+})));
 
 interface PublishCommand {
   binary: string;

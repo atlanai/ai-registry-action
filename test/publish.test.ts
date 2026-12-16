@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { describe, it, type TestContext } from "node:test";
+import { ActionError } from "../src/action.ts";
 import { AiregOutputTooLarge, type Command, type Registry } from "../src/aireg.ts";
 import { PUBLISH_FAILURE_MARKER } from "../src/constants.ts";
 import type { GitHubRequestOptions } from "../src/github.ts";
@@ -134,6 +135,39 @@ describe("runPublish", () => {
     assert.equal(run.runtimeLeft, false);
   });
 
+  it("reports a refusal in the job summary, which is a dispatch run's only report", async t => {
+    const run = await publish({ t, environment: { GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_SHA: SHA }, answer: () => { throw refusal("conflict", "The registry refused `my-skill`.", "Name a new version."); } });
+    assert.match(run.summary, /^<h3>❌ Publishing <code>ccccccc<\/code> failed<\/h3>\n<p>The registry refused <code>my-skill<\/code>\.<\/p>\n<p><b>To fix:<\/b> rerunning fails the same way\./);
+    assert.match(run.summary, /aireg suggests: Name a new version\./);
+    assert.match(run.summary, /<sub>aireg 0\.2\.0/);
+  });
+
+  it("titles the failure annotation and leaves aireg's exit status out of it", async t => {
+    const run = await publish({ t, environment: { GITHUB_EVENT_NAME: "workflow_dispatch" }, answer: () => { throw refusal("conflict", "The registry refused `my-skill`.", "Name a new version."); } });
+    assert.ok(run.error instanceof ActionError);
+    assert.equal(run.error.title, "Publish refused");
+    assert.equal(run.error.message, "The registry refused `my-skill`. Hint: Name a new version.");
+  });
+
+  for (const code of ["unauthorized", "forbidden"]) {
+    it(`replaces aireg's sign-in advice with the step's token on ${code}`, async t => {
+      const run = await publish({ t, environment: { GITHUB_EVENT_NAME: "workflow_dispatch" }, answer: () => { throw refusal(code, "acme refused the credential.", "Sign in with the desktop app."); } });
+      assert.ok(run.error instanceof ActionError);
+      assert.equal(run.error.title, "Registry token not accepted");
+      assert.match(run.error.message, /^acme refused the credential\. Hint: pass the registry's token to this step as `AIREG_TOKEN_<ALIAS>`/);
+      assert.doesNotMatch(run.summary, /desktop app/);
+      assert.match(run.summary, /update the registry token this step is given/);
+    });
+  }
+
+  it("reports a failure before aireg ran in the job summary, without a version", async t => {
+    const run = await publish({ t, manifest: null, environment: { GITHUB_EVENT_NAME: "workflow_dispatch" } });
+    assert.match(run.summary, /^<h3>❌ Publishing failed<\/h3>\n<p>add \.registry\/manifest\.yml/);
+    assert.doesNotMatch(run.summary, /aireg \d/);
+    assert.ok(run.error instanceof ActionError);
+    assert.equal(run.error.title, "Publish failed");
+  });
+
   it("fails before installing without a tracked manifest", async t => {
     const run = await publish({ t, manifest: null, environment: { GITHUB_EVENT_NAME: "workflow_dispatch" } });
     assert.match(String(run.error), /^Error: add \.registry\/manifest\.yml/);
@@ -247,6 +281,9 @@ describe("assertDefaultBranch", () => {
     assert.match(String(run.error), /only from the repository's default branch/);
     assert.deepEqual(run.installs, []);
     assert.equal(run.outputs, "");
+    assert.match(run.summary, /^<h3>⏭️ Nothing was published<\/h3>\n<p>ai-registry Action publishes only from the repository's default branch<\/p>/);
+    assert.ok(run.error instanceof ActionError);
+    assert.equal(run.error.title, "Publish not started");
   });
 });
 
